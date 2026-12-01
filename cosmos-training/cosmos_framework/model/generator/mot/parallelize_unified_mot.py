@@ -233,7 +233,7 @@ def _selective_ac_policy(ac: ActivationCheckpointingConfig):
         op_name = getattr(func, "__name__", str(func))
         if any(pattern.search(op_name) for pattern in save_ops_regex):
             return CheckpointPolicy.MUST_SAVE
-        if save_mm_shapes and func == torch.ops.aten.mm.default and tuple(args[1].shape) in save_mm_shapes:
+        if save_mm_shapes and func in (torch.ops.aten.mm.default, torch.ops.aten.matmul.default) and len(args) > 1 and isinstance(args[1], torch.Tensor) and tuple(args[1].shape) in save_mm_shapes:
             return CheckpointPolicy.MUST_SAVE
         return CheckpointPolicy.MUST_RECOMPUTE
 
@@ -314,6 +314,50 @@ def apply_compile(model: nn.Module, config: CompileConfig) -> None:
     if config.coordinate_descent_tuning:
         compile_options["coordinate_descent_tuning"] = True
 
+    is_npu = os.environ.get("LITEGEN_DEVICE", "") == "npu" or os.environ.get("COSMOS_DEVICE", "") == "npu"
+    if is_npu:
+        if os.environ.get("COSMOS_NPU_COMPILE_WHOLE_BLOCK") == "1":
+            import torch_npu
+            if "post6" in getattr(torch_npu, "__version__", ""):
+                from migration.npu.triton_ops import patch_npu_inductor_ir
+                patch_npu_inductor_ir()
+            _use_custom_op = os.environ.get("COSMOS_NPU_PACKED_CUSTOM_OP") == "1"
+            if _use_custom_op:
+                from migration.npu import packed_attention  # register custom_op before Dynamo
+            if os.environ.get("COSMOS_NPU_COMPILED_FUSIONS") == "1":
+                if not _use_custom_op:
+                    raise ValueError("Compiled fusions require the packed-attention fullgraph path")
+                from migration.npu.compiled_fusions import CompiledReLU2
+
+                if os.environ.get("COSMOS_NPU_USE_COMPILED_RELU2", "1") == "1":
+                    for module in model.modules():
+                        if module.__class__.__name__ == "Nemotron3DenseVLMLP" and hasattr(module, "act_fn"):
+                            module.act_fn = CompiledReLU2()
+                torch._dynamo.config.suppress_errors = False
+                torch._dynamo.config.fail_on_recompile_limit_hit = True
+            _fg = _use_custom_op
+            _dyn_env = os.environ.get("COSMOS_NPU_COMPILE_DYNAMIC", "")
+            _dyn = None if _dyn_env == "auto" else (True if _dyn_env == "1" else (False if _dyn_env == "0" else config.compile_dynamic))
+            for layer_id, block in model.model.layers.named_children():
+                block = torch.compile(
+                    block,
+                    backend="inductor",
+                    fullgraph=_fg,
+                    dynamic=_dyn,
+                    options=compile_options or None,
+                )
+                model.model.layers.register_module(layer_id, block)
+            log.info(f"NPU Inductor ({getattr(torch_npu, '__version__', '?')}): compiled whole TransformerBlocks (fullgraph={_fg}, dynamic={_dyn})")
+            return
+        from migration.npu.triton_ops import FusedReLU2
+        compiled_mod = FusedReLU2()
+        n_patched = 0
+        for m in model.modules():
+            if m.__class__.__name__ == "Nemotron3DenseVLMLP" and hasattr(m, "act_fn"):
+                m.act_fn = compiled_mod
+                n_patched += 1
+        log.info(f"NPU Triton: replaced ReLU^2 act_fn with FusedReLU2 on {n_patched} MLP modules")
+        return
     for layer_id, block in model.model.layers.named_children():
         block = torch.compile(
             block,

@@ -135,6 +135,14 @@ class Nemotron3DenseVLMLP(nn.Module):
             self.act_fn = lambda x: F.relu(x).square()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            os.environ.get("COSMOS_NPU_FUSED_RELU2_DOWN") == "1"
+            and self.training
+            and x.device.type == "npu"
+            and x.dtype == torch.bfloat16
+        ):
+            from migration.npu.candidate_fusions import fused_relu2_down_proj
+            return fused_relu2_down_proj(self.up_proj(x), self.down_proj.weight, self.down_proj.bias)
         return self.down_proj(self.act_fn(self.up_proj(x)))
 
 

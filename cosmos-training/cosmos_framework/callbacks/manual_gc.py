@@ -25,6 +25,16 @@ class ManualGarbageCollection(EveryN):
         self.counter = 0
         self.warm = warm_up
         self.gc_level = gc_level
+        self._gc_disabled = False
+
+    def on_training_step_end(self, model, data_batch, output_batch, loss, iteration=0):
+        # Disable auto GC right after warm_up steps (after dataloader workers are forked),
+        # instead of waiting until iteration == every_n * warm_up!
+        if not self._gc_disabled and iteration >= self.warm:
+            gc.disable()
+            self._gc_disabled = True
+            log.critical(f"Garbage collection disabled at iteration {iteration}")
+        super().on_training_step_end(model, data_batch, output_batch, loss, iteration=iteration)
 
     def every_n_impl(self, trainer, model, data_batch, output_batch, loss, iteration):
         del trainer, model, data_batch, output_batch, loss

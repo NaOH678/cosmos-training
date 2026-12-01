@@ -74,6 +74,7 @@ if [[ "$DEVICE_KIND" == cuda ]]; then export LD_LIBRARY_PATH=''; fi
 export PYTHONPATH="$REPO_ROOT/..:$REPO_ROOT" PYTHONUNBUFFERED=1
 LITEGEN_ROOT="${LITEGEN_ROOT:-$REPO_ROOT/../LiteGen.dev}"
 if [[ -r "$LITEGEN_ROOT/litegen/__init__.py" ]]; then export PYTHONPATH="$REPO_ROOT/..:$REPO_ROOT:$LITEGEN_ROOT"; fi
+if [[ -n "${COSMOS_EXTRA_PYTHONPATH:-}" ]]; then export PYTHONPATH="$PYTHONPATH:$COSMOS_EXTRA_PYTHONPATH"; fi
 if [[ "${COSMOS_TRAINING_BACKEND:-native}" == litegen ]]; then
     "$TRAIN_PYTHON" - <<'PY_CHECK'
 import inspect

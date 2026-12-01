@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 import json
+import os
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -630,9 +631,6 @@ class PackedAttentionMoT(nn.Module):
         q_und = self.q_norm(q_und)  # [N_und,num_heads,head_dim]
         k_und = self.k_norm(k_und)  # [N_und,num_kv_heads,head_dim]
 
-        q_gen = self.q_norm_moe_gen(q_gen)  # [N_gen,num_heads,head_dim]
-        k_gen = self.k_norm_moe_gen(k_gen)  # [N_gen,num_kv_heads,head_dim]
-
         packed_cos = packed_position_embeddings[0]
         packed_sin = packed_position_embeddings[1]
 
@@ -643,13 +641,36 @@ class PackedAttentionMoT(nn.Module):
             get_und_seq(packed_sin),
             unsqueeze_dim=1,
         )  # q_und_: [N_und,num_heads,head_dim], k_und_: [N_und,num_kv_heads,head_dim]
-        q_gen_, k_gen_ = self._apply_rotary_pos_emb(
-            q_gen,
-            k_gen,
-            get_gen_seq(packed_cos),
-            get_gen_seq(packed_sin),
-            unsqueeze_dim=1,
-        )  # q_gen_: [N_gen,num_heads,head_dim], k_gen_: [N_gen,num_kv_heads,head_dim]
+        cos_gen, sin_gen = get_gen_seq(packed_cos), get_gen_seq(packed_sin)
+        if (
+            os.environ.get("COSMOS_NPU_NORM_ROPE") == "1"
+            and self.training
+            and self._pointflow_edge
+            and q_gen.device.type == "npu"
+            and q_gen.dtype == k_gen.dtype == cos_gen.dtype == sin_gen.dtype == torch.bfloat16
+            and q_gen.ndim == 3
+            and k_gen.ndim == 3
+            and cos_gen.shape == (q_gen.shape[0], 128)
+            and sin_gen.shape == (q_gen.shape[0], 128)
+            and (q_gen.shape[1] & (q_gen.shape[1] - 1)) == 0
+            and (k_gen.shape[1] & (k_gen.shape[1] - 1)) == 0
+            and q_gen.shape[-1] == 128
+            and not cos_gen.requires_grad
+            and not sin_gen.requires_grad
+            and not isinstance(self.q_norm_moe_gen, nn.Identity)
+            and getattr(attention_mask, "local_geometry_partition", None) is None
+            and getattr(attention_mask, "pointflow_modalities", None) is None
+        ):
+            from migration.npu.candidate_fusions import local_norm_weight, norm_rope
+
+            q_gen_ = norm_rope(q_gen, local_norm_weight(self.q_norm_moe_gen), cos_gen, sin_gen,
+                               self.q_norm_moe_gen.variance_epsilon)
+            k_gen_ = norm_rope(k_gen, local_norm_weight(self.k_norm_moe_gen), cos_gen, sin_gen,
+                               self.k_norm_moe_gen.variance_epsilon)
+        else:
+            q_gen = self.q_norm_moe_gen(q_gen)
+            k_gen = self.k_norm_moe_gen(k_gen)
+            q_gen_, k_gen_ = self._apply_rotary_pos_emb(q_gen, k_gen, cos_gen, sin_gen, unsqueeze_dim=1)
 
         packed_query_states_ = from_und_gen_splits(q_und_, q_gen_, pack)  # [N_und+N_gen,num_heads,head_dim]
         packed_key_states_ = from_und_gen_splits(k_und_, k_gen_, pack)  # [N_und+N_gen,num_kv_heads,head_dim]
@@ -1159,11 +1180,22 @@ class MoTDecoderLayer(nn.Module):
             gen_only: When True, skip the understanding pathway (und K/V come from cache).
         """
         # Pre-Attention layernorm
-        pack_norm_out = from_und_gen_splits(
-            self.input_layernorm(get_und_seq(input)),  # [N_und,hidden_size]
-            self.input_layernorm_moe_gen(get_gen_seq(input)),  # [N_gen,hidden_size]
-            input,
-        )  # [N_und+N_gen,hidden_size]
+        _und_in, _gen_in = get_und_seq(input), get_gen_seq(input)
+        if (
+            os.environ.get("COSMOS_NPU_TRITON_RMSNORM") == "1"
+            and self.training
+            and _gen_in.device.type == "npu"
+            and _gen_in.dtype == torch.bfloat16
+            and _gen_in.ndim == 2
+            and _gen_in.shape[1] == 2048
+        ):
+            from migration.npu.candidate_fusions import local_norm_weight, triton_rmsnorm
+            _ln_und = triton_rmsnorm(_und_in, local_norm_weight(self.input_layernorm), self.input_layernorm.variance_epsilon)
+            _ln_gen = triton_rmsnorm(_gen_in, local_norm_weight(self.input_layernorm_moe_gen), self.input_layernorm_moe_gen.variance_epsilon)
+        else:
+            _ln_und = self.input_layernorm(_und_in)
+            _ln_gen = self.input_layernorm_moe_gen(_gen_in)
+        pack_norm_out = from_und_gen_splits(_ln_und, _ln_gen, input)  # [N_und+N_gen,hidden_size]
 
         # Self Attention + Residual
         kv_to_store: KVToStore | None = None
@@ -1214,8 +1246,45 @@ class MoTDecoderLayer(nn.Module):
                 natten_metadata=natten_metadata,
                 memory_value=memory_value,
             )
-            residual_und = get_und_seq(input) + get_und_seq(pack_attn_out)  # [N_und,hidden_size]
-            residual_gen = get_gen_seq(input) + get_gen_seq(pack_attn_out)  # [N_gen,hidden_size]
+            und_input, gen_input = get_und_seq(input), get_gen_seq(input)
+            und_attn, gen_attn = get_und_seq(pack_attn_out), get_gen_seq(pack_attn_out)
+            residual_norm = (
+                os.environ.get("COSMOS_NPU_RESIDUAL_RMSNORM") == "1"
+                and self.training
+                and self.self_attn._pointflow_edge
+                and gen_input.device.type == "npu"
+                and gen_input.dtype == gen_attn.dtype == torch.bfloat16
+            )
+            triton_add_rms = (
+                os.environ.get("COSMOS_NPU_TRITON_ADD_RMSNORM") == "1"
+                and self.training
+                and gen_input.device.type == "npu"
+                and gen_input.dtype == gen_attn.dtype == torch.bfloat16
+                and gen_input.ndim == 2
+                and gen_input.shape[1] == 2048
+            )
+            if triton_add_rms:
+                from migration.npu.candidate_fusions import local_norm_weight, triton_add_rmsnorm
+
+                ln_out_und, residual_und = triton_add_rmsnorm(
+                    und_input, und_attn, local_norm_weight(self.post_attention_layernorm),
+                    self.post_attention_layernorm.variance_epsilon,
+                )
+                ln_out_gen, residual_gen = triton_add_rmsnorm(
+                    gen_input, gen_attn, local_norm_weight(self.post_attention_layernorm_moe_gen),
+                    self.post_attention_layernorm_moe_gen.variance_epsilon,
+                )
+            else:
+                residual_und = und_input + und_attn
+                if residual_norm:
+                    from migration.npu.candidate_fusions import local_norm_weight, residual_rmsnorm
+
+                    norm = self.post_attention_layernorm_moe_gen
+                    ln_out_gen, _, residual_gen = residual_rmsnorm(
+                        gen_input, gen_attn, local_norm_weight(norm), norm.variance_epsilon,
+                    )
+                else:
+                    residual_gen = gen_input + gen_attn
 
         # Pre-MLP layernorm and processing
         lbl_metadata_dict: dict[str, LBLMetadata] = dict()
@@ -1223,7 +1292,8 @@ class MoTDecoderLayer(nn.Module):
         if gen_only:
             # gen_only: skip und, compute gen tokens only
             ln_out_und = residual_gen.new_empty(0, residual_gen.shape[-1])
-            ln_out_gen = self.post_attention_layernorm_moe_gen(residual_gen)
+            if not (residual_norm or triton_add_rms):
+                ln_out_gen = self.post_attention_layernorm_moe_gen(residual_gen)
 
             # UNPAD MLP INPUT (gen only)
             gen_len = pack_attn_out["_num_full_tokens"]
@@ -1245,8 +1315,10 @@ class MoTDecoderLayer(nn.Module):
             mlp_out_gen_seq = residual_gen + mlp_out_gen
         else:
             # STANDARD PATH: Process both und and gen tokens
-            ln_out_und = self.post_attention_layernorm(residual_und)  # [N_und,hidden_size]
-            ln_out_gen = self.post_attention_layernorm_moe_gen(residual_gen)  # [N_gen,hidden_size]
+            if not triton_add_rms:
+                ln_out_und = self.post_attention_layernorm(residual_und)  # [N_und,hidden_size]
+                if not residual_norm:
+                    ln_out_gen = self.post_attention_layernorm_moe_gen(residual_gen)  # [N_gen,hidden_size]
 
             # UNPAD MLP INPUT ===============
             # NOTE: This is only need for the MoE auxiliary loss computation and to avoid

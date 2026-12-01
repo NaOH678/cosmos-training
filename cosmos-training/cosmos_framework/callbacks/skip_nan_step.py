@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.distributed as dist
 from litegen import device as accelerator
@@ -41,6 +43,10 @@ class SkipNaNStep(Callback):
         loss: torch.Tensor,
         iteration: int = 0,
     ) -> None:
+        interval = int(os.environ.get("COSMOS_NPU_SKIP_NAN_INTERVAL", "1"))
+        if interval == 0 or (interval > 1 and (iteration + 1) % interval != 0):
+            self._nan_detected = False
+            return
         if torch.isnan(loss).any() or torch.isinf(loss).any():
             self._nan_detected = True
 
@@ -52,6 +58,9 @@ class SkipNaNStep(Callback):
         grad_scaler: torch.amp.GradScaler,
         iteration: int = 0,
     ) -> None:
+        interval = int(os.environ.get("COSMOS_NPU_SKIP_NAN_INTERVAL", "1"))
+        if interval == 0 or (interval > 1 and (iteration + 1) % interval != 0):
+            return
         nan_flag = torch.tensor([1.0 if self._nan_detected else 0.0], device=accelerator.get_device())
         dist.all_reduce(nan_flag, op=dist.ReduceOp.SUM)
         nan_rank_count = int(nan_flag.item())

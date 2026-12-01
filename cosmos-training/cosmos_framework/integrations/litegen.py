@@ -46,7 +46,7 @@ def make_config(config, *, world_size=None):
         raise ValueError(f"Training requires an accelerator backend, received {device!r}")
     if device == "npu" and config.model.config.get("natten_parameter_list") is not None:
         raise ValueError("NPU neighborhood/sparse attention is not implemented; use the WAM two_way recipe")
-    if device == "npu" and config.model.config.compile.enabled:
+    if device == "npu" and config.model.config.compile.enabled and os.environ.get("COSMOS_ALLOW_NPU_COMPILE") != "1":
         raise ValueError("NPU compilation is not validated; set model.config.compile.enabled=false")
     batch = config.dataloader_train.dataloader.batch_size
     return MainConfig.from_dict(

@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 import math
+import os
+
+_TIMESTEP_FREQS_CACHE: dict = {}
 
 import torch
 from torch import nn
@@ -63,9 +66,18 @@ class TimestepEmbedder(nn.Module):
         :return: an (N, D) Tensor of positional embeddings.
         """
         half = dim // 2
-        freqs = torch.exp(-math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32) / half).to(
-            device=t.device
-        )
+        if os.environ.get("COSMOS_NPU_FAST_TIMESTEP") == "1":
+            cache_key = (half, max_period, t.device)
+            freqs = _TIMESTEP_FREQS_CACHE.get(cache_key)
+            if freqs is None:
+                freqs = torch.exp(
+                    -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32, device=t.device) / half
+                )
+                _TIMESTEP_FREQS_CACHE[cache_key] = freqs
+        else:
+            freqs = torch.exp(-math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32) / half).to(
+                device=t.device
+            )
         args = t[:, None] * freqs[None]  # [N,D/2]
         embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)  # [N,D]
         if dim % 2:

@@ -185,6 +185,13 @@ def reference_attention(
     return (out, lse) if return_lse else out
 
 
+def _maybe_disable_dynamo(fn):
+    if os.environ.get("COSMOS_NPU_DISABLE_ATTN_DYNAMO") == "1":
+        return torch._dynamo.disable(fn)
+    return fn
+
+
+@_maybe_disable_dynamo
 def npu_attention(
     query,
     key,
@@ -204,6 +211,20 @@ def npu_attention(
 ):
     if backend_kwargs:
         raise ValueError("NPU attention has no backend_kwargs overrides")
+    if (
+        os.environ.get("COSMOS_NPU_PACKED_CUSTOM_OP") == "1"
+        and cumulative_seqlen_Q is not None
+        and cumulative_seqlen_KV is not None
+        and not return_lse
+        and not deterministic
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and (not is_causal or causal_type in (CausalType.TopLeft, CausalType.DontCare))
+    ):
+        from migration.npu.packed_attention import packed_attention
+        _scale = float(scale if scale is not None else query.shape[-1] ** -0.5)
+        _qo = getattr(cumulative_seqlen_Q, "_host_tensor_cache", cumulative_seqlen_Q)
+        _ko = getattr(cumulative_seqlen_KV, "_host_tensor_cache", cumulative_seqlen_KV)
+        return packed_attention(query, key, value, _qo, _ko, _scale, bool(is_causal), False)[0]
     if is_causal and causal_type is None:
         raise ValueError("causal_type is required for causal attention")
     if deterministic:
@@ -295,7 +316,10 @@ def npu_attention(
         qends = _host_ints(cumulative_seqlen_Q)[1:] if cumulative_seqlen_Q is not None else _host_ints(seqlens_Q.cumsum(0))
         kends = _host_ints(cumulative_seqlen_KV)[1:] if cumulative_seqlen_KV is not None else _host_ints(seqlens_KV.cumsum(0))
         q = query[0, : qends[-1]]
-        k, v = _expand_kv(q, key[0, : kends[-1]], value[0, : kends[-1]])
+        if os.environ.get('COSMOS_NPU_NATIVE_GQA') == '1' and query.dtype in (torch.bfloat16, torch.float16):
+            k, v = key[0, : kends[-1]], value[0, : kends[-1]]  # FA handles GQA natively
+        else:
+            k, v = _expand_kv(q, key[0, : kends[-1]], value[0, : kends[-1]])
         out = torch_npu.npu_fusion_attention(
             q.contiguous(),
             k.contiguous(),

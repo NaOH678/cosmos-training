@@ -3,6 +3,7 @@
 import functools
 import inspect
 import os
+import time
 import signal
 from typing import Any
 
@@ -266,6 +267,8 @@ class ImaginaireTrainer:
             while True:
                 dataloader_train_iter = iter(dataloader_train)
                 while True:
+                    _jdiag = os.environ.get('COSMOS_NPU_JITTER_DIAG') == '1'
+                    _jt0 = time.perf_counter() if _jdiag else 0.0
                     self.callbacks.on_before_dataloading(iteration)
                     try:
                         with (
@@ -291,8 +294,10 @@ class ImaginaireTrainer:
                     if iteration >= self.config.trainer.max_iter:
                         _end_training = True
                         break
+                    _jt1 = time.perf_counter() if _jdiag else 0.0
                     # Move all tensors in the data batch to GPU device.
                     data_batch = misc.to(data_batch, device=accelerator.get_device())
+                    _jt2 = time.perf_counter() if _jdiag else 0.0
                     # The actual training step.
                     self.callbacks.on_training_step_start(model, data_batch, iteration=iteration)
                     self.callbacks.on_training_step_batch_start(model, data_batch, iteration=iteration)
@@ -320,7 +325,15 @@ class ImaginaireTrainer:
                     # Save checkpoint.
                     if iteration % self.config.checkpoint.save_iter == 0:
                         self.checkpointer.save(model, optimizer, scheduler, grad_scaler, iteration=iteration)
+                    _jt3 = time.perf_counter() if _jdiag else 0.0
                     self.callbacks.on_training_step_end(model, data_batch, output_batch, loss, iteration=iteration)
+                    if _jdiag:
+                        _jt4 = time.perf_counter()
+                        _st = torch.npu.memory_stats() if hasattr(torch, 'npu') else {}
+                        _resv = torch.npu.memory_reserved() / (1024**3) if hasattr(torch, 'npu') else 0.0
+                        _ret = _st.get('num_alloc_retries', 0)
+                        _seg = _st.get('segment.all.current', 0)
+                        log.info(f'[JITTER] iter={iteration} data={(_jt1-_jt0)*1000:.1f}ms h2d={(_jt2-_jt1)*1000:.1f}ms step={(_jt3-_jt2)*1000:.1f}ms(f={getattr(self,"_jfwd_ms",0):.0f}/b={getattr(self,"_jbwd_ms",0):.0f}/o={getattr(self,"_jopt_ms",0):.0f}) cb={(_jt4-_jt3)*1000:.1f}ms tot={(_jt4-_jt0)*1000:.1f}ms resv={_resv:.2f}G retries={_ret} seg={_seg}', rank0_only=False)
                     # Validation.
                     if self.config.trainer.run_validation and iteration % self.config.trainer.validation_iter == 0:
                         self.validate(model, dataloader_val, iteration=iteration)
@@ -338,7 +351,8 @@ class ImaginaireTrainer:
         log.success("Done with training.")
         if sm_carveout:
             torch._C._set_sm_carveout_experimental(None)
-        if iteration % self.config.checkpoint.save_iter != 0:
+        if (iteration % self.config.checkpoint.save_iter != 0
+                and os.environ.get("COSMOS_DIAG_SKIP_FINAL_CHECKPOINT") != "1"):
             self.checkpointer.save(model, optimizer, scheduler, grad_scaler, iteration=iteration)
         self.callbacks.on_train_end(model, iteration=iteration)
         self.checkpointer.finalize()
@@ -380,7 +394,9 @@ class ImaginaireTrainer:
                 with self.straggler_detector.profile_section(
                     "fwd", self.config.trainer.straggler_detection.analyze_forward
                 ):
+                    _jf0 = time.perf_counter()
                     output_batch, loss = model_ddp.training_step(data, iteration)
+                    self._jfwd_ms = (time.perf_counter() - _jf0) * 1000
             self.callbacks.on_after_forward(iteration=iteration)
             model = model_ddp.module if self.config.trainer.distributed_parallelism == "ddp" else model_ddp
             self.callbacks.on_before_backward(model, loss, iteration=iteration)
@@ -389,8 +405,10 @@ class ImaginaireTrainer:
                     "bwd", self.config.trainer.straggler_detection.analyze_backward
                 ):
                     loss_scaled = grad_scaler.scale(loss / self.config.trainer.grad_accum_iter)
+                    _jb0 = time.perf_counter()
                     loss_scaled.backward()
                     model.on_after_backward()
+                    self._jbwd_ms = (time.perf_counter() - _jb0) * 1000
             self.callbacks.on_after_backward(model, iteration=iteration)
         grad_accum_iter += 1
         if grad_accum_iter == self.config.trainer.grad_accum_iter:
@@ -406,6 +424,7 @@ class ImaginaireTrainer:
                     self.callbacks.on_before_zero_grad(model, optimizer, scheduler, iteration=iteration)
                     model.on_before_zero_grad(optimizer, scheduler, iteration=iteration)
                     self._zero_grad(model, optimizer, iteration)
+                    self._jopt_ms = (time.perf_counter() - _jb0) * 1000 - getattr(self, "_jbwd_ms", 0.0)
             grad_accum_iter = 0
         return output_batch, loss, grad_accum_iter
 

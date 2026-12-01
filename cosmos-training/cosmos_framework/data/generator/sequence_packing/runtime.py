@@ -1,3 +1,4 @@
+import os
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
@@ -77,9 +78,10 @@ def _compute_mode_indices_and_offsets(
             next_offset += split_len
             offsets.append(next_offset)
         start += split_len
-    return torch.tensor(indices, dtype=torch.int32, device=device), torch.tensor(  # [N_mode_tokens], [N_mode_splits+1]
-        offsets, dtype=torch.int32, device=device
-    )
+    t_offsets = torch.tensor(offsets, dtype=torch.int32, device=device)
+    t_offsets._host_list_cache = offsets
+    t_offsets._host_tensor_cache = torch.tensor(offsets, dtype=torch.int32)
+    return torch.tensor(indices, dtype=torch.int32, device=device), t_offsets
 
 
 # Pad causal_seq and full_only_seq to have length 2048 if not already at that size
@@ -150,8 +152,12 @@ def init_sequence_pack(
     _max_causal_len = max((split_lens[i] for i in range(len(split_lens)) if attn_modes[i] == "causal"), default=0)
     _max_full_len = max((split_lens[i] for i in range(len(split_lens)) if attn_modes[i] == "full"), default=0)
 
-    sample_lens_cu = torch.tensor([0] + sample_lens, device=device, dtype=torch.int32)  # [N_samples+1]
-    _sample_offsets = torch.cumsum(sample_lens_cu, dim=0, dtype=torch.int32)  # [N_samples+1]
+    sample_offsets_list = [0]
+    for _sl in sample_lens:
+        sample_offsets_list.append(sample_offsets_list[-1] + int(_sl))
+    _sample_offsets = torch.tensor(sample_offsets_list, device=device, dtype=torch.int32)  # [N_samples+1]
+    _sample_offsets._host_list_cache = sample_offsets_list
+    _sample_offsets._host_tensor_cache = torch.tensor(sample_offsets_list, dtype=torch.int32)
 
     _causal_indices, _causal_seq_offsets = _compute_mode_indices_and_offsets(split_lens, attn_modes, "causal", device)
     _full_indices, _full_only_seq_offsets = _compute_mode_indices_and_offsets(split_lens, attn_modes, "full", device)
@@ -432,6 +438,14 @@ def get_all_seq(pack: SequencePack) -> torch.Tensor:
     _ensure_core_metadata(pack)
     if pack["is_sharded"]:
         assert False, "get_all_seq is not supported in context parallel sharded mode"
+    if os.environ.get("COSMOS_NPU_TRITON_SCATTER") == "1" and pack["causal_seq"].device.type == "npu":
+        from migration.npu.triton_ops import fused_pack_scatter
+        _triton_out = fused_pack_scatter(
+            pack["causal_seq"], pack["full_only_seq"], pack["_causal_indices"], pack["_full_indices"],
+            compiled=os.environ.get("COSMOS_NPU_COMPILED_FUSIONS") == "1",
+        )
+        if _triton_out is not None:
+            return _triton_out
     out = pack["causal_seq"].new_zeros(
         int(pack["_causal_indices"].shape[0] + pack["_full_indices"].shape[0]), *pack["causal_seq"].shape[1:]
     )  # [seq_len,D]

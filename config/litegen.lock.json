@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/DeepLink-org/LiteGen.dev.git",
   "branch": "lmr-cosmos",
-  "commit": "ee78b808835018bf0b1cd25b8a30be9d82a27db5",
+  "commit": "5f76746600db394964b2bf90f1934d61160fb328",
   "base_branch": "develop",
   "base_commit": "ceff826ad729151fb385b1f4df787ebc4b5bd888"
 }

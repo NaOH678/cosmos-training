@@ -33,6 +33,48 @@ def maybe_enable_profiling(config, *, global_step: int = 0):
     enable_profiling = config.trainer.profiling.enable_profiling
     profile_freq = config.trainer.profiling.profile_freq
 
+    if enable_profiling and accelerator.device_type() == "npu":
+        import torch_npu
+
+        trace_dir = os.path.join(config.job.path_local, "npu_trace")
+        if distributed.get_rank() == 0:
+            os.makedirs(trace_dir, exist_ok=True)
+        distributed.barrier()
+
+        warmup = config.trainer.profiling.profile_warmup
+        active = config.trainer.profiling.profile_active
+        _validate_profile_schedule(profile_freq=profile_freq, warmup=warmup, active=active)
+        wait = profile_freq - (active + warmup)
+
+        rank = distributed.get_rank()
+        if rank not in config.trainer.profiling.target_ranks:
+            yield None
+            return
+
+        experimental_config = torch_npu.profiler._ExperimentalConfig(
+            profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+            aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
+            data_simplification=True,
+            export_type=torch_npu.profiler.ExportType.Text,
+        )
+        log.info(
+            f"NPU Profiling active (rank={rank}, wait={wait}, warmup={warmup}, active={active}). "
+            f"Traces will be saved at {trace_dir}"
+        )
+        with torch_npu.profiler.profile(
+            activities=[
+                torch_npu.profiler.ProfilerActivity.CPU,
+                torch_npu.profiler.ProfilerActivity.NPU,
+            ],
+            schedule=torch_npu.profiler.schedule(wait=wait, warmup=warmup, active=active, repeat=1),
+            on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(trace_dir),
+            record_shapes=config.trainer.profiling.record_shape,
+            profile_memory=config.trainer.profiling.profile_memory,
+            with_stack=config.trainer.profiling.with_stack,
+            experimental_config=experimental_config,
+        ) as npu_profiler:
+            yield npu_profiler
+        return
     if enable_profiling and accelerator.device_type() != "cuda":
         raise NotImplementedError("Use the device-specific profiler for non-CUDA training")
     if enable_profiling:
