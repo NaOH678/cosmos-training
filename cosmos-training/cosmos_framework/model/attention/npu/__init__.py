@@ -96,7 +96,7 @@ def _expand_kv(query, key, value):
 def _assemble(values, query, packed, *, fill=0):
     if not packed:
         return torch.stack(values)
-    output = torch.cat(values)
+    output = values[0] if len(values) == 1 else torch.cat(values)
     # Cosmos may append padding after all real packed tokens. Padding is not
     # an extra sample and must never become a key for a real query.
     missing = query.shape[1] - output.shape[0]
@@ -315,11 +315,13 @@ def npu_attention(
     if packed and not is_causal:
         qends = _host_ints(cumulative_seqlen_Q)[1:] if cumulative_seqlen_Q is not None else _host_ints(seqlens_Q.cumsum(0))
         kends = _host_ints(cumulative_seqlen_KV)[1:] if cumulative_seqlen_KV is not None else _host_ints(seqlens_KV.cumsum(0))
-        q = query[0, : qends[-1]]
+        q = query.squeeze(0) if qends[-1] == query.shape[1] else query[0, : qends[-1]]
+        k_s = key.squeeze(0) if kends[-1] == key.shape[1] else key[0, : kends[-1]]
+        v_s = value.squeeze(0) if kends[-1] == value.shape[1] else value[0, : kends[-1]]
         if os.environ.get('COSMOS_NPU_NATIVE_GQA') == '1' and query.dtype in (torch.bfloat16, torch.float16):
-            k, v = key[0, : kends[-1]], value[0, : kends[-1]]  # FA handles GQA natively
+            k, v = k_s, v_s  # FA handles GQA natively
         else:
-            k, v = _expand_kv(q, key[0, : kends[-1]], value[0, : kends[-1]])
+            k, v = _expand_kv(q, k_s, v_s)
         out = torch_npu.npu_fusion_attention(
             q.contiguous(),
             k.contiguous(),
@@ -351,8 +353,9 @@ def npu_attention(
         kends = _host_ints(cumulative_seqlen_KV)[1:]
         # TopLeft with equal Q/K lengths == sparse_mode 3; bail out otherwise.
         if all(a == b for a, b in zip(qends, kends)):
-            q = query[0, : qends[-1]]
-            k, v = key[0, : kends[-1]], value[0, : kends[-1]]  # FA handles GQA natively
+            q = query.squeeze(0) if qends[-1] == query.shape[1] else query[0, : qends[-1]]
+            k = key.squeeze(0) if kends[-1] == key.shape[1] else key[0, : kends[-1]]
+            v = value.squeeze(0) if kends[-1] == value.shape[1] else value[0, : kends[-1]]  # FA handles GQA natively
             out = torch_npu.npu_fusion_attention(
                 q.contiguous(),
                 k.contiguous(),

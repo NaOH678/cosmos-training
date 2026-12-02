@@ -1325,8 +1325,10 @@ class MoTDecoderLayer(nn.Module):
             #       artificial expert inbalance due to routing padding tokens.
             gen_len = pack_attn_out["_num_full_tokens"]
             und_len = pack_attn_out["_num_causal_tokens"]
-            ln_out_und_unpadded = ln_out_und[:und_len]  # [N_und_unpadded,hidden_size]
-            ln_out_gen_unpadded = ln_out_gen[:gen_len]  # [N_gen_unpadded,hidden_size]
+            _und_no_pad = (und_len == ln_out_und.shape[0])
+            _gen_no_pad = (gen_len == ln_out_gen.shape[0])
+            ln_out_und_unpadded = ln_out_und if _und_no_pad else ln_out_und[:und_len]  # [N_und_unpadded,hidden_size]
+            ln_out_gen_unpadded = ln_out_gen if _gen_no_pad else ln_out_gen[:gen_len]  # [N_gen_unpadded,hidden_size]
 
             mlp_out_und_unpadded, lbl_metadata_und = _run_mlp(self.mlp, ln_out_und_unpadded)
             # mlp_out_und_unpadded: [N_und_unpadded,hidden_size]
@@ -1334,8 +1336,8 @@ class MoTDecoderLayer(nn.Module):
             # mlp_out_gen_unpadded: [N_gen_unpadded,hidden_size]
 
             # PAD MLP OUTPUT ===============
-            mlp_out_und = torch.cat([mlp_out_und_unpadded, ln_out_und[und_len:]], dim=0)  # [N_und,hidden_size]
-            mlp_out_gen = torch.cat([mlp_out_gen_unpadded, ln_out_gen[gen_len:]], dim=0)  # [N_gen,hidden_size]
+            mlp_out_und = mlp_out_und_unpadded if _und_no_pad else torch.cat([mlp_out_und_unpadded, ln_out_und[und_len:]], dim=0)
+            mlp_out_gen = mlp_out_gen_unpadded if _gen_no_pad else torch.cat([mlp_out_gen_unpadded, ln_out_gen[gen_len:]], dim=0)
 
             if lbl_metadata_und is not None:
                 lbl_metadata_dict["und"] = lbl_metadata_und

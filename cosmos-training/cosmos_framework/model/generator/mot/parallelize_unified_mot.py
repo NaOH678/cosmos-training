@@ -295,12 +295,43 @@ def apply_ac(
         return
 
     layers = model.model.layers
-    for layer_id, transformer_block in layers.named_children():
+    mlp_only = os.environ.get("COSMOS_NPU_AC_MLP_ONLY") == "1"
+    skip_k = int(os.environ.get("COSMOS_NPU_AC_SKIP_LAYERS", "0") or "0")
+    save_up_k = int(os.environ.get("COSMOS_NPU_AC_SAVE_UP_LAYERS", "0") or "0")
+    all_items = list(layers.named_children())
+    n_layers = len(all_items)
+    skip_set = {round(i * n_layers / skip_k) for i in range(skip_k)} if skip_k > 0 else set()
+    save_up_set = {round(i * n_layers / save_up_k) for i in range(save_up_k)} if save_up_k > 0 else set()
+
+    if mlp_only:
+        for idx, (layer_id, transformer_block) in enumerate(all_items):
+            if idx in skip_set:
+                continue
+            if hasattr(transformer_block, "mlp"):
+                transformer_block.mlp = _apply_full_ac(transformer_block.mlp, config)
+            if hasattr(transformer_block, "mlp_moe_gen"):
+                transformer_block.mlp_moe_gen = _apply_full_ac(transformer_block.mlp_moe_gen, config)
+        log.info(f"NPU AC: MLP-only full AC applied on {n_layers - len(skip_set)}/{n_layers} layers (skip={sorted(skip_set)})")
+        return
+
+    import copy as _copy
+    up_cfg = None
+    if save_up_set:
+        up_cfg = _copy.deepcopy(config)
+        if [2048, 9216] not in [list(x) for x in up_cfg.save_mm_shapes]:
+            up_cfg.save_mm_shapes = list(up_cfg.save_mm_shapes) + [[2048, 9216]]
+
+    for idx, (layer_id, transformer_block) in enumerate(all_items):
+        if idx in skip_set:
+            continue
+        layer_cfg = up_cfg if idx in save_up_set else config
         transformer_block = _apply_ac_to_transformer_block(
             transformer_block,
-            config,
+            layer_cfg,
         )
         layers.register_module(layer_id, transformer_block)
+    if skip_set or save_up_set:
+        log.info(f"NPU AC: skip_layers={sorted(skip_set)}, save_up_layers={sorted(save_up_set)}")
 
 
 def apply_compile(model: nn.Module, config: CompileConfig) -> None:

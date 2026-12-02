@@ -235,6 +235,18 @@ class ImaginaireTrainer:
             model_ddp = model
         else:
             raise ValueError(f"Unknown distributed parallelism mode: {self.config.trainer.distributed_parallelism}")
+        if os.environ.get("COSMOS_NPU_CPU_PIN") == "1":
+            try:
+                _lrank = int(os.environ.get("LOCAL_RANK", "0"))
+                _lworld = int(os.environ.get("LOCAL_WORLD_SIZE", "8"))
+                _avail = sorted(os.sched_getaffinity(0))
+                if len(_avail) >= _lworld * 8:
+                    _per = len(_avail) // _lworld
+                    _my_cpus = _avail[_lrank * _per : (_lrank + 1) * _per]
+                    os.sched_setaffinity(0, _my_cpus)
+                    log.info(f"[RANK {distributed.get_rank()}] [CPU-PIN] local_rank={_lrank}/{_lworld} pinned to {len(_my_cpus)} CPUs: {_my_cpus[0]}-{_my_cpus[-1]}")
+            except Exception as _e:
+                log.warning(f"[CPU-PIN] failed: {_e}")
         log.info("Starting training...")
         sm_carveout = int(os.environ.get("GROUPED_MM_SM_CARVEOUT", "0"))
         if sm_carveout:
