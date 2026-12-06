@@ -85,6 +85,18 @@ def _segments(query, key, value, cumulative_seqlen_Q=None, cumulative_seqlen_KV=
     ], True
 
 
+
+_CAUSAL_TND_MASK_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _causal_tnd_mask(device: torch.device) -> torch.Tensor:
+    mask = _CAUSAL_TND_MASK_CACHE.get(device)
+    if mask is None:
+        mask = torch.triu(torch.ones((2048, 2048), device=device, dtype=torch.bool), diagonal=1)
+        _CAUSAL_TND_MASK_CACHE[device] = mask
+    return mask
+
+
 def _expand_kv(query, key, value):
     factor = query.shape[-2] // key.shape[-2]
     if factor > 1:
@@ -364,6 +376,7 @@ def npu_attention(
                 input_layout="TND",
                 scale=scale,
                 keep_prob=1.0,
+                atten_mask=_causal_tnd_mask(q.device),
                 actual_seq_qlen=qends,
                 actual_seq_kvlen=kends,
                 sparse_mode=3,
