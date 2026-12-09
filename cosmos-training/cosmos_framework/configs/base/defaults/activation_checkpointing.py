@@ -62,6 +62,19 @@ class ActivationCheckpointingConfig:
     # Empty preserves the existing policy. Does not select addmm/bmm.
     save_mm_shapes: list[list[int]] = attrs.field(factory=list)
 
+    # Extra aten.mm saves that apply ONLY to the transformer layers listed in
+    # ``save_mm_layers``, e.g. stash up_proj on just 8 layers instead of all 28.
+    # Additive on top of the global ``save_mm_shapes`` (which still saves on
+    # every layer); does not change that set. MoT only.
+    save_mm_extra_shapes: list[list[int]] = attrs.field(factory=list)
+
+    # Restrict ``save_mm_extra_shapes`` to these transformer layers (e.g.
+    # [0..7] to stash up_proj on only 8 layers without the all-layer memory
+    # blow-up). Empty = all layers (the global behaviour). Only the extra
+    # mm/shape save is narrowed; ``save_mm_shapes`` and ``save_ops_regex``
+    # attention saves remain global. MoT only.
+    save_mm_layers: list[int] = attrs.field(factory=list)
+
     # Stash and restore RNG state across recompute boundaries. Required for
     # deterministic output vs. non-checkpointed passes; slower otherwise.
     # MoT only — unused on the VLM path.

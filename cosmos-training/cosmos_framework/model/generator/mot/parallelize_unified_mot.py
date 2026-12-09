@@ -34,7 +34,7 @@ from cosmos_framework.data.generator.sequence_packing.runtime import (
 from cosmos_framework.model.generator.mot.attention import SplitInfo, dispatch_attention
 from cosmos_framework.model.generator.mot.context_parallel_utils import context_parallel_attention
 from cosmos_framework.model.generator.utils.memory import KVToStore, MemoryValue
-from cosmos_framework.utils import log
+from cosmos_framework.utils import gate_probe, log
 from cosmos_framework.utils.generator.parallelism import ParallelDims
 
 
@@ -222,18 +222,71 @@ class ARReplicatedIODispatch(nn.Module):
         return local_output_pack, kv_to_store
 
 
-def _selective_ac_policy(ac: ActivationCheckpointingConfig):
+_AC_SEEN_SHAPES = set()
+
+
+def _selective_ac_policy(ac: ActivationCheckpointingConfig, layer_id: int | None = None):
     """Build the additive name/weight-shape save policy outside compilation."""
     save_ops_regex = [re.compile(pattern) for pattern in ac.save_ops_regex]
     save_mm_shapes = tuple(tuple(shape) for shape in ac.save_mm_shapes)
-    if any(len(shape) != 2 or any(not isinstance(d, int) or d <= 0 for d in shape) for shape in save_mm_shapes):
-        raise ValueError("save_mm_shapes must contain positive [input_width, output_width] pairs")
+    # Extra mm/shape saves that apply ONLY to the transformer layers listed in
+    # ``save_mm_layers`` (e.g. stash up_proj on just 8 layers). This is additive
+    # on top of the global ``save_mm_shapes``: the global set is untouched and
+    # still saves on every layer. An empty ``save_mm_layers`` means "all layers"
+    # for the extra set too, matching the global behaviour.
+    save_mm_extra_shapes = tuple(
+        tuple(shape) for shape in (getattr(ac, "save_mm_extra_shapes", []) or [])
+    )
+    save_mm_layers = {int(x) for x in getattr(ac, "save_mm_layers", []) or []}
+    extra_layer_ok = not save_mm_layers or (layer_id is not None and layer_id in save_mm_layers)
+    for _name, _shapes in (("save_mm_shapes", save_mm_shapes), ("save_mm_extra_shapes", save_mm_extra_shapes)):
+        if any(len(shape) != 2 or any(not isinstance(d, int) or d <= 0 for d in shape) for shape in _shapes):
+            raise ValueError(f"{_name} must contain positive [input_width, output_width] pairs")
+    # COSMOS_NPU_AC_FIX=1: the shipped save_ops_regex still carries CUDA op
+    # names ('_flash_attn.*forward') and the mm matcher only looks at
+    # aten.mm.default, so on NPU every layer's fused attention is recomputed
+    # in backward (profiled: FlashAttentionScore 112 calls vs grad 56) and
+    # matmul saves from save_mm_shapes never fire on the aten.matmul path.
+    ac_fix = os.environ.get("COSMOS_NPU_AC_FIX") == "1"
+    acfix_seen = [0]
+    extra_seen = [0]
+    shape_debug = os.environ.get("COSMOS_AC_SHAPE_DEBUG") == "1"
 
     def wrapped_policy(ctx, func, *args, **kwargs) -> CheckpointPolicy:
         op_name = getattr(func, "__name__", str(func))
+        if shape_debug and func in (torch.ops.aten.mm.default, torch.ops.aten.matmul.default):
+            shp = tuple(args[1].shape)
+            if shp not in _AC_SEEN_SHAPES:
+                _AC_SEEN_SHAPES.add(shp)
+                import sys
+                print(f"[acshape] L{layer_id} matmul rhs {shp}", file=sys.stderr)
+                sys.stderr.flush()
         if any(pattern.search(op_name) for pattern in save_ops_regex):
+            gate_probe.hit("ac_save_regex")
             return CheckpointPolicy.MUST_SAVE
-        if save_mm_shapes and func == torch.ops.aten.mm.default and tuple(args[1].shape) in save_mm_shapes:
+        if ac_fix and ("npu_fusion_attention" in op_name or "flash_attention" in op_name.lower()):
+            gate_probe.hit("ac_save_attn")
+            if acfix_seen[0] < 3:
+                acfix_seen[0] += 1
+                import sys
+                print(f"[acfix] MUST_SAVE attention op: {op_name}", file=sys.stderr)
+            return CheckpointPolicy.MUST_SAVE
+        if save_mm_shapes and func in (torch.ops.aten.mm.default, torch.ops.aten.matmul.default) \
+                and tuple(args[1].shape) in save_mm_shapes:
+            gate_probe.hit("ac_save_mm")
+            if ac_fix and acfix_seen[0] < 6:
+                acfix_seen[0] += 1
+                import sys
+                print(f"[acfix] MUST_SAVE matmul {op_name} {tuple(args[1].shape)}", file=sys.stderr)
+            return CheckpointPolicy.MUST_SAVE
+        if extra_layer_ok and save_mm_extra_shapes \
+                and func in (torch.ops.aten.mm.default, torch.ops.aten.matmul.default) \
+                and tuple(args[1].shape) in save_mm_extra_shapes:
+            gate_probe.hit("ac_save_extra")
+            if extra_seen[0] < 6:
+                extra_seen[0] += 1
+                import sys
+                print(f"[acfix] MUST_SAVE extra matmul L{layer_id} {op_name} {tuple(args[1].shape)}", file=sys.stderr)
             return CheckpointPolicy.MUST_SAVE
         return CheckpointPolicy.MUST_RECOMPUTE
 
@@ -243,9 +296,10 @@ def _selective_ac_policy(ac: ActivationCheckpointingConfig):
 def _apply_selective_ac(
     module: nn.Module,
     ac: ActivationCheckpointingConfig,
+    layer_id: int | None = None,
 ) -> nn.Module:
     """Apply per-op selective activation checkpointing to ``module``."""
-    policy = _selective_ac_policy(ac)
+    policy = _selective_ac_policy(ac, layer_id)
 
     return ptd_checkpoint_wrapper(
         module,
@@ -270,11 +324,12 @@ def _apply_full_ac(
 def _apply_ac_to_transformer_block(
     module: nn.Module,
     config: ActivationCheckpointingConfig,
+    layer_id: int | None = None,
 ) -> nn.Module:
     if config.mode == "full":
         return _apply_full_ac(module, config)
     elif config.mode == "selective":
-        return _apply_selective_ac(module, config)
+        return _apply_selective_ac(module, config, layer_id)
     else:
         raise ValueError(f"Invalid AC mode: {config.mode}.")
 
@@ -296,9 +351,11 @@ def apply_ac(
 
     layers = model.model.layers
     for layer_id, transformer_block in layers.named_children():
+        lid = int(layer_id) if str(layer_id).isdigit() else None
         transformer_block = _apply_ac_to_transformer_block(
             transformer_block,
             config,
+            lid,
         )
         layers.register_module(layer_id, transformer_block)
 
@@ -416,10 +473,11 @@ def apply_fsdp(
         model (nn.Module): The model to apply data parallelism to.
         parallel_dims (ParallelDims): The device mesh to use for data parallelism and expert parallel.
     """
-    for _, block in model.model.layers.named_children():
+    blocks = list(model.model.layers.children())
+    for block in blocks:
         fully_shard(block, mesh=parallel_dims.dp_mesh)
         register_fsdp_forward_method(block, "reasoner_forward")
-    # Optional gradient-average fusion (env-gated): for bf16 grads FSDP2
+    # Optional gradient-average fusion (env-gated probe): for bf16 grads FSDP2
     # asks HCCL for ReduceOp.AVG, but the c10d HCCL backend emulates AVG as
     # SUM + a separate in-place ``div_(world_size)`` kernel on the
     # reduce-scatter stream (one per FSDP unit per step).  Those div kernels

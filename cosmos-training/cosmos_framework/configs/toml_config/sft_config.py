@@ -235,6 +235,23 @@ class ActivationCheckpointingConfig(BaseModel):
             "[input_width, output_width]. Does not select addmm/bmm. MoT only."
         ),
     )
+    save_mm_extra_shapes: list[list[int]] = Field(
+        default_factory=list,
+        description=(
+            "Extra aten.mm outputs to save under selective AC, selected by RHS "
+            "[input_width, output_width], applied ONLY to the layers in "
+            "save_mm_layers. Additive on top of the global save_mm_shapes. MoT only."
+        ),
+    )
+    save_mm_layers: list[int] = Field(
+        default_factory=list,
+        description=(
+            "Restrict save_mm_extra_shapes to these transformer layers "
+            "(e.g. [0,1,2,3,4,5,6,7]) so only those layers stash up_proj, avoiding "
+            "the all-layer memory blow-up. Empty = all layers. save_mm_shapes and "
+            "save_ops_regex attention saves stay global. MoT only."
+        ),
+    )
     preserve_rng_state: bool = Field(
         default=True,
         description=(
