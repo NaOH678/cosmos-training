@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 import json
+import os
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -10,6 +11,14 @@ from typing import Any
 import torch
 from litegen import device as accelerator
 from torch import nn
+
+# COSMOS_NPU_NOCOPY=1: port of shichaojian's 695b469 guard -- when the MLP input
+# has no padding tail, skip both the `[:len]` slice view and the re-pad cat.
+_NOCOPY = os.environ.get("COSMOS_NPU_NOCOPY") == "1"
+
+
+def _pad_cat(padded: torch.Tensor, tail: torch.Tensor) -> torch.Tensor:
+    return torch.cat([padded, tail], dim=0)
 from torch.distributed import ProcessGroup
 
 from cosmos_framework.data.generator.sequence_packing.runtime import (
@@ -1234,7 +1243,7 @@ class MoTDecoderLayer(nn.Module):
             # mlp_out_gen_unpadded: [N_gen_unpadded,hidden_size]
 
             # PAD MLP OUTPUT (gen only)
-            mlp_out_gen = torch.cat([mlp_out_gen_unpadded, ln_out_gen[gen_len:]], dim=0)  # [N_gen,hidden_size]
+            mlp_out_gen = _pad_cat(mlp_out_gen_unpadded, ln_out_gen[gen_len:])  # [N_gen,hidden_size]
 
             # Build metadata dict (no und metadata in optimized path)
             if lbl_metadata_gen is not None:
@@ -1253,8 +1262,10 @@ class MoTDecoderLayer(nn.Module):
             #       artificial expert inbalance due to routing padding tokens.
             gen_len = pack_attn_out["_num_full_tokens"]
             und_len = pack_attn_out["_num_causal_tokens"]
-            ln_out_und_unpadded = ln_out_und[:und_len]  # [N_und_unpadded,hidden_size]
-            ln_out_gen_unpadded = ln_out_gen[:gen_len]  # [N_gen_unpadded,hidden_size]
+            _und_no_pad = _NOCOPY and und_len == ln_out_und.shape[0]
+            _gen_no_pad = _NOCOPY and gen_len == ln_out_gen.shape[0]
+            ln_out_und_unpadded = ln_out_und if _und_no_pad else ln_out_und[:und_len]  # [N_und_unpadded,hidden_size]
+            ln_out_gen_unpadded = ln_out_gen if _gen_no_pad else ln_out_gen[:gen_len]  # [N_gen_unpadded,hidden_size]
 
             mlp_out_und_unpadded, lbl_metadata_und = _run_mlp(self.mlp, ln_out_und_unpadded)
             # mlp_out_und_unpadded: [N_und_unpadded,hidden_size]
@@ -1262,8 +1273,8 @@ class MoTDecoderLayer(nn.Module):
             # mlp_out_gen_unpadded: [N_gen_unpadded,hidden_size]
 
             # PAD MLP OUTPUT ===============
-            mlp_out_und = torch.cat([mlp_out_und_unpadded, ln_out_und[und_len:]], dim=0)  # [N_und,hidden_size]
-            mlp_out_gen = torch.cat([mlp_out_gen_unpadded, ln_out_gen[gen_len:]], dim=0)  # [N_gen,hidden_size]
+            mlp_out_und = mlp_out_und_unpadded if _und_no_pad else _pad_cat(mlp_out_und_unpadded, ln_out_und[und_len:])  # [N_und,hidden_size]
+            mlp_out_gen = mlp_out_gen_unpadded if _gen_no_pad else _pad_cat(mlp_out_gen_unpadded, ln_out_gen[gen_len:])  # [N_gen,hidden_size]
 
             if lbl_metadata_und is not None:
                 lbl_metadata_dict["und"] = lbl_metadata_und

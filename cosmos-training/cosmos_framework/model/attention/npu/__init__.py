@@ -13,6 +13,13 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from cosmos_framework.model.attention.masks import CausalType
+from cosmos_framework.utils import gate_probe
+
+# COSMOS_NPU_NOCOPY=1: port of shichaojian's npu-opt-3.84s 695b469 guards.
+# When a packed tensor has no padding tail, ``t[0, :end]`` still constructs a
+# view/op that the NPU runtime lowers to a TensorMove around FA; use
+# ``squeeze(0)`` instead.  Numerically identical (end == full length).
+_NOCOPY = os.environ.get("COSMOS_NPU_NOCOPY") == "1"
 
 
 def _host_ints(t):
@@ -96,7 +103,14 @@ def _expand_kv(query, key, value):
 def _assemble(values, query, packed, *, fill=0):
     if not packed:
         return torch.stack(values)
-    output = torch.cat(values)
+    # Fast path: a single full-length segment needs no copy at all (torch.cat
+    # of one tensor is an identity copy of the whole [T,H,D] output).
+    if len(values) == 1 and values[0].shape[0] == query.shape[1]:
+        return values[0].unsqueeze(0)
+    if len(values) == 1:
+        output = values[0]
+    else:
+        output = torch.cat(values)
     # Cosmos may append padding after all real packed tokens. Padding is not
     # an extra sample and must never become a key for a real query.
     missing = query.shape[1] - output.shape[0]
@@ -246,6 +260,7 @@ def npu_attention(
     # and materialize segments only if a fallback path is actually taken.
     lazy_segments = os.environ.get("COSMOS_NPU_SEGMENTS_LAZY") == "1" and cumulative_seqlen_Q is not None
     if lazy_segments:
+        gate_probe.hit("segments_lazy")
         segments, packed = _segments(query, key, value, cumulative_seqlen_Q, cumulative_seqlen_KV, seqlens_Q, seqlens_KV, build_views=False)
         _check_causal(None, is_causal, causal_type)
         if causal_type is CausalType.DontCare:
@@ -294,8 +309,10 @@ def npu_attention(
     if packed and not is_causal:
         qends = _host_ints(cumulative_seqlen_Q)[1:] if cumulative_seqlen_Q is not None else _host_ints(seqlens_Q.cumsum(0))
         kends = _host_ints(cumulative_seqlen_KV)[1:] if cumulative_seqlen_KV is not None else _host_ints(seqlens_KV.cumsum(0))
-        q = query[0, : qends[-1]]
-        k, v = _expand_kv(q, key[0, : kends[-1]], value[0, : kends[-1]])
+        q = query.squeeze(0) if _NOCOPY and qends[-1] == query.shape[1] else query[0, : qends[-1]]
+        k_s = key.squeeze(0) if _NOCOPY and kends[-1] == key.shape[1] else key[0, : kends[-1]]
+        v_s = value.squeeze(0) if _NOCOPY and kends[-1] == value.shape[1] else value[0, : kends[-1]]
+        k, v = _expand_kv(q, k_s, v_s)
         out = torch_npu.npu_fusion_attention(
             q.contiguous(),
             k.contiguous(),
@@ -327,8 +344,12 @@ def npu_attention(
         kends = _host_ints(cumulative_seqlen_KV)[1:]
         # TopLeft with equal Q/K lengths == sparse_mode 3; bail out otherwise.
         if all(a == b for a, b in zip(qends, kends)):
-            q = query[0, : qends[-1]]
-            k, v = key[0, : kends[-1]], value[0, : kends[-1]]  # FA handles GQA natively
+            gate_probe.hit("fa_tnd")
+            if _NOCOPY and qends[-1] == query.shape[1]:
+                gate_probe.hit("nocopy")
+            q = query.squeeze(0) if _NOCOPY and qends[-1] == query.shape[1] else query[0, : qends[-1]]
+            k = key.squeeze(0) if _NOCOPY and kends[-1] == key.shape[1] else key[0, : kends[-1]]
+            v = value.squeeze(0) if _NOCOPY and kends[-1] == value.shape[1] else value[0, : kends[-1]]  # FA handles GQA natively
             out = torch_npu.npu_fusion_attention(
                 q.contiguous(),
                 k.contiguous(),
