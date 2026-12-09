@@ -40,6 +40,7 @@ from cosmos_framework.model.generator.mot.attention import (
 )
 
 # Nemotron 3 Dense VL imports
+from cosmos_framework.utils import gate_probe
 from cosmos_framework.model.generator.reasoner.nemotron_3_dense_vl.configuration_nemotron_3_dense_vl import (
     Nemotron3DenseVLTextConfig,
 )
@@ -639,11 +640,14 @@ class PackedAttentionMoT(nn.Module):
         packed_cos = packed_position_embeddings[0]
         packed_sin = packed_position_embeddings[1]
 
-        # Env-gated fused path (COSMOS_NPU_TRITONFUSE_QKROPE=1, default on
-        # under the master gate): per-head RMSNorm + GPT-NeoX half-rotation
-        # RoPE on the packed bf16 tokens, one persistent Triton kernel per
-        # Q/K tensor.  Falls through to the vendor chain for any unsupported
-        # norm/shape/dtype combination.
+        # Env-gated fused path: per-head RMSNorm + GPT-NeoX half-rotation
+        # RoPE on the packed bf16 tokens, one kernel per Q/K tensor.  Triton
+        # persistent kernels (COSMOS_NPU_TRITONFUSE_QKROPE=1, default on under
+        # the master gate) take priority; the AscendC op
+        # (COSMOS_NPU_HYOPS_QKROPE=1, op bench T=52k: fwd 1.12 vs 1.40 ms,
+        # bwd 2.62 vs 4.49 ms vs the vendor chain) is the fallback.  Either
+        # falls through to the vendor chain for any unsupported module/shape/
+        # dtype combination.
         q_und_ = k_und_ = q_gen_ = k_gen_ = None
         from cosmos_framework.utils import triton_fuse_npu
 
@@ -668,6 +672,33 @@ class PackedAttentionMoT(nn.Module):
             )
             if fused is not None:
                 q_gen_, k_gen_ = fused
+        if (q_und_ is None or q_gen_ is None) and os.environ.get("COSMOS_NPU_HYOPS_QKROPE") == "1":
+            from cosmos_framework.utils import hyops_npu
+
+            if hyops_npu.enabled():
+                if q_und_ is None:
+                    gate_probe.hit("hyops_qkrope")
+                    fused = hyops_npu.qk_norm_rope_packed(
+                        self.q_norm,
+                        self.k_norm,
+                        q_und,
+                        k_und,
+                        get_und_seq(packed_cos),
+                        get_und_seq(packed_sin),
+                    )
+                    if fused is not None:
+                        q_und_, k_und_ = fused
+                if q_gen_ is None:
+                    fused = hyops_npu.qk_norm_rope_packed(
+                        self.q_norm_moe_gen,
+                        self.k_norm_moe_gen,
+                        q_gen,
+                        k_gen,
+                        get_gen_seq(packed_cos),
+                        get_gen_seq(packed_sin),
+                    )
+                    if fused is not None:
+                        q_gen_, k_gen_ = fused
         if q_und_ is None:
             q_und = self.q_norm(q_und)  # [N_und,num_heads,head_dim]
             k_und = self.k_norm(k_und)  # [N_und,num_kv_heads,head_dim]
@@ -706,6 +737,17 @@ class PackedAttentionMoT(nn.Module):
                     get_und_seq(packed_cos),
                     get_und_seq(packed_sin),
                 )
+            if k_und_for_gen_ is None and os.environ.get("COSMOS_NPU_HYOPS_QKROPE") == "1":
+                from cosmos_framework.utils import hyops_npu
+
+                if hyops_npu.enabled():
+                    gate_probe.hit("hyops_qkrope_k")
+                    k_und_for_gen_ = hyops_npu.qk_norm_rope_k(
+                        self.k_norm_und_for_gen,
+                        k_und,
+                        get_und_seq(packed_cos),
+                        get_und_seq(packed_sin),
+                    )
             if k_und_for_gen_ is None:
                 k_und_normalized = self.k_norm_und_for_gen(k_und)  # RMSNorm before RoPE
                 _, k_und_for_gen_ = self._apply_rotary_pos_emb(
@@ -1053,18 +1095,26 @@ def _impl_forward(
     # Derive gen_only once (outside compile) if using MemoryState
     memory_gen_only = memory.is_gen_only() if memory is not None else False
 
+    # COSMOS_NPU_HYOPS_CROSSADD=1 (see MoTDecoderLayer.forward): layers return
+    # the add operands ``(residual, mlp_out)`` instead of their sum, and the
+    # next layer's input RMSNorm fuses the add.  ``None`` keeps the default
+    # sum-carrying protocol.
+    cross_pending: tuple[SequencePack, SequencePack] | None = None
     for i, decoder_layer in enumerate(self.layers):
         # MemoryState: produce read-only MemoryValue for this layer (outside compile)
         memory_value = memory.read_for_layer(i) if memory is not None else None
 
-        hidden_states, lbl_metadata_dict, kv_to_store = decoder_layer(
+        layer_out = decoder_layer(
             hidden_states,
             attention_mask,
             position_embeddings,
             natten_metadata=None if natten_metadata_list is None else natten_metadata_list[i],
             memory_value=memory_value,
             gen_only=memory_gen_only,
+            cross_pending=cross_pending,
         )
+        hidden_states, lbl_metadata_dict, kv_to_store = layer_out[0], layer_out[1], layer_out[2]
+        cross_pending = layer_out[3] if len(layer_out) > 3 else None
 
         # MemoryState: store K/V produced by this layer (outside compile)
         if kv_to_store is not None and memory is not None:
@@ -1093,6 +1143,16 @@ def _impl_forward(
                 mean_router_prob_per_expert=mean_router_prob_per_expert,
                 top_k=top_k,
             )
+
+    if cross_pending is not None:
+        # Cross-layer add fusion: the last layer returned the add operands, so
+        # materialise the final residual sum exactly once for the output norm.
+        _res_out, _mlp_out = cross_pending
+        hidden_states = from_und_gen_splits(
+            get_und_seq(_res_out) + get_und_seq(_mlp_out),
+            get_gen_seq(_res_out) + get_gen_seq(_mlp_out),
+            hidden_states,
+        )
 
     hidden_states_out = zeros_like(hidden_states)
     set_und_seq(hidden_states_out, self.norm(get_und_seq(hidden_states)))  # [N_und,hidden_size]
@@ -1188,10 +1248,20 @@ class MoTDecoderLayer(nn.Module):
         natten_metadata: dict | None = None,
         memory_value: MemoryValue | None = None,
         gen_only: bool = False,
-    ) -> tuple[SequencePack, dict[str, LBLMetadata], KVToStore | None]:
+        cross_pending: tuple[SequencePack, SequencePack] | None = None,
+    ) -> tuple[SequencePack, dict[str, LBLMetadata], KVToStore | None] | tuple[
+        SequencePack, dict[str, LBLMetadata], KVToStore | None, tuple[SequencePack, SequencePack]
+    ]:
         """Forward pass with MoT routing and optional memory-augmented attention.
 
         Returns a 3-tuple: ``(hidden_states, lbl_metadata_dict, kv_to_store)``.
+
+        With ``COSMOS_NPU_HYOPS_CROSSADD=1`` a 4-tuple is returned whose last
+        element is ``(residual_pack, mlp_out_pack)``; ``hidden_states`` is then
+        the residual-stream pack (NOT the sum) and the next layer fuses the
+        residual add into its input RMSNorm.  ``cross_pending`` carries that
+        pair in; ``None`` means this layer must apply its input norm eagerly
+        (first layer, or gate off).
         ``kv_to_store`` is non-None when ``memory_value`` is provided,
         containing ``(gen_k, gen_v, und_k, und_v)`` to be written back by
         ``MemoryState.write_for_layer()`` outside the ``torch.compile``
@@ -1204,13 +1274,46 @@ class MoTDecoderLayer(nn.Module):
             natten_metadata: Optional NATTEN metadata for neighborhood attention.
             memory_value: Read-only tensor container from MemoryState.read_for_layer().
             gen_only: When True, skip the understanding pathway (und K/V come from cache).
+            cross_pending: Optional ``(residual, mlp_out)`` pack pair from the
+                previous layer (``COSMOS_NPU_HYOPS_CROSSADD=1``); when present
+                the input RMSNorm fuses the residual add.
         """
+        # COSMOS_NPU_HYOPS_CROSSADD=1: carry (residual, mlp_out) across the
+        # layer boundary instead of the pre-summed hidden states, so the next
+        # layer's input RMSNorm can fuse the residual add (one elementwise
+        # kernel fewer per layer per stream, plus the read/write it would do).
+        cross_on = os.environ.get("COSMOS_NPU_HYOPS_CROSSADD") == "1"
+        if cross_on:
+            gate_probe.hit("hyops_crossadd")
+
         # Pre-Attention layernorm
-        pack_norm_out = from_und_gen_splits(
-            self.input_layernorm(get_und_seq(input)),  # [N_und,hidden_size]
-            self.input_layernorm_moe_gen(get_gen_seq(input)),  # [N_gen,hidden_size]
-            input,
-        )  # [N_und+N_gen,hidden_size]
+        if cross_on and cross_pending is not None:
+            from cosmos_framework.utils import hyops_npu
+
+            res_in, mlp_in = cross_pending
+            fused = hyops_npu.add_rms_norm_cross(
+                self.input_layernorm, get_und_seq(mlp_in), get_und_seq(res_in)
+            )
+            if fused is not None:
+                norm_und_in, s_und = fused
+            else:
+                s_und = get_und_seq(res_in) + get_und_seq(mlp_in)
+                norm_und_in = self.input_layernorm(s_und)
+            fused = hyops_npu.add_rms_norm_cross(
+                self.input_layernorm_moe_gen, get_gen_seq(mlp_in), get_gen_seq(res_in)
+            )
+            if fused is not None:
+                norm_gen_in, s_gen = fused
+            else:
+                s_gen = get_gen_seq(res_in) + get_gen_seq(mlp_in)
+                norm_gen_in = self.input_layernorm_moe_gen(s_gen)
+            # Continue the layer on the fused sum, so every residual add below
+            # (and the post-attention fused norm) behaves exactly as before.
+            input = from_und_gen_splits(s_und, s_gen, input)
+        else:
+            norm_und_in = self.input_layernorm(get_und_seq(input))  # [N_und,hidden_size]
+            norm_gen_in = self.input_layernorm_moe_gen(get_gen_seq(input))  # [N_gen,hidden_size]
+        pack_norm_out = from_und_gen_splits(norm_und_in, norm_gen_in, input)  # [N_und+N_gen,hidden_size]
 
         # Self Attention + Residual
         kv_to_store: KVToStore | None = None
@@ -1251,7 +1354,8 @@ class MoTDecoderLayer(nn.Module):
             # No residual_und here: the gen_only MLP branch below builds its own
             # length-0 und sequence for ``mlp_out_und_seq``; carrying one through
             # this branch is dead code.  COSMOS_NPU_TRITONFUSE_ADDRMS=1 fuses
-            # the residual add into the following RMSNorm.
+            # the residual add into the following RMSNorm; COSMOS_NPU_HYOPS_ADDRMS=1
+            # is the AscendC fallback.
             residual_gen = ln_out_gen = None
             from cosmos_framework.utils import triton_fuse_npu
 
@@ -1262,6 +1366,18 @@ class MoTDecoderLayer(nn.Module):
             )
             if fused is not None:
                 ln_out_gen, residual_gen = fused
+            if residual_gen is None and os.environ.get("COSMOS_NPU_HYOPS_ADDRMS") == "1":
+                from cosmos_framework.utils import hyops_npu
+
+                if hyops_npu.enabled():
+                    fused = hyops_npu.add_rms_norm_packed(
+                        self.post_attention_layernorm_moe_gen,
+                        gen_attn_out,
+                        get_gen_seq(input),
+                    )
+                    if fused is not None:
+                        gate_probe.hit("hyops_addrms")
+                        ln_out_gen, residual_gen = fused
             if residual_gen is None:
                 residual_gen = get_gen_seq(input) + gen_attn_out
         else:
@@ -1290,6 +1406,28 @@ class MoTDecoderLayer(nn.Module):
             )
             if fused is not None:
                 ln_out_gen, residual_gen = fused
+            # Env-gated fused path (COSMOS_NPU_HYOPS_ADDRMS=1): one AscendC
+            # kernel does the residual add and the following RMSNorm; it also
+            # returns the sum so the residual stream continues here.  Falls
+            # through to add-then-norm for unsupported shapes.
+            if (residual_und is None or residual_gen is None) and os.environ.get("COSMOS_NPU_HYOPS_ADDRMS") == "1":
+                from cosmos_framework.utils import hyops_npu
+
+                if hyops_npu.enabled():
+                    fused = hyops_npu.add_rms_norm_packed(
+                        self.post_attention_layernorm,
+                        get_und_seq(pack_attn_out),
+                        get_und_seq(input),
+                    )
+                    if fused is not None:
+                        ln_out_und, residual_und = fused
+                    fused = hyops_npu.add_rms_norm_packed(
+                        self.post_attention_layernorm_moe_gen,
+                        get_gen_seq(pack_attn_out),
+                        get_gen_seq(input),
+                    )
+                    if fused is not None:
+                        ln_out_gen, residual_gen = fused
             if residual_und is None:
                 residual_und = get_und_seq(input) + get_und_seq(pack_attn_out)  # [N_und,hidden_size]
             if residual_gen is None:
@@ -1320,8 +1458,9 @@ class MoTDecoderLayer(nn.Module):
                 lbl_metadata_dict["gen"] = lbl_metadata_gen
 
             # Final output with residual (gen only)
-            mlp_out_und_seq = residual_gen.new_empty(0, residual_gen.shape[-1])
-            mlp_out_gen_seq = residual_gen + mlp_out_gen
+            if not cross_on:
+                mlp_out_und_seq = residual_gen.new_empty(0, residual_gen.shape[-1])
+                mlp_out_gen_seq = residual_gen + mlp_out_gen
         else:
             # STANDARD PATH: Process both und and gen tokens
             if ln_out_und is None:
@@ -1353,8 +1492,21 @@ class MoTDecoderLayer(nn.Module):
             if lbl_metadata_gen is not None:
                 lbl_metadata_dict["gen"] = lbl_metadata_gen
 
-            mlp_out_und_seq = residual_und + mlp_out_und  # [N_und,hidden_size]
-            mlp_out_gen_seq = residual_gen + mlp_out_gen  # [N_gen,hidden_size]
+            if not cross_on:
+                mlp_out_und_seq = residual_und + mlp_out_und  # [N_und,hidden_size]
+                mlp_out_gen_seq = residual_gen + mlp_out_gen  # [N_gen,hidden_size]
+
+        if cross_on:
+            # Carry the add operands; the next layer's input RMSNorm fuses the
+            # add (the final sum is materialised once after the last layer).
+            if gen_only:
+                empty_und = residual_gen.new_empty(0, residual_gen.shape[-1])
+                res_out = from_und_gen_splits(empty_und, residual_gen, input)
+                mlp_res_out = from_und_gen_splits(empty_und, mlp_out_gen, input)
+            else:
+                res_out = from_und_gen_splits(residual_und, residual_gen, input)
+                mlp_res_out = from_und_gen_splits(mlp_out_und, mlp_out_gen, input)
+            return res_out, lbl_metadata_dict, kv_to_store, (res_out, mlp_res_out)
 
         return from_und_gen_splits(mlp_out_und_seq, mlp_out_gen_seq, input), lbl_metadata_dict, kv_to_store
 

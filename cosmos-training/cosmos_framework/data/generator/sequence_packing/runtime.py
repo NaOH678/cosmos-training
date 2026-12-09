@@ -18,6 +18,9 @@ _PACK_EMPTY = os.environ.get("COSMOS_NPU_PACK_EMPTY") == "1"
 # 1.75 -> 1.08 ms/call). Guarded by the all-causal/full attn_modes check (the
 # two scatters then cover every row, so no zero-fill is needed).
 _PACK_FN = os.environ.get("COSMOS_NPU_PACK_FN") == "1"
+# COSMOS_NPU_HYOPS_PACK=1 (inside _PACK_FN): do the two row scatters with the
+# fused AscendC pack_scatter kernel instead of two advanced-indexing writes.
+_HYOPS_PACK = os.environ.get("COSMOS_NPU_HYOPS_PACK") == "1"
 import torch
 
 from cosmos_framework.utils import gate_probe
@@ -28,14 +31,30 @@ class _PackScatterFn(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, causal_seq, full_only_seq, causal_idx, full_idx):
-        gate_probe.hit("pack_fallback")
-        out = causal_seq.new_empty(
-            int(causal_idx.shape[0] + full_idx.shape[0]), *causal_seq.shape[1:]
-        )
-        if causal_seq.shape[0] > 0:
-            out[causal_idx] = causal_seq[: causal_idx.shape[0]]
-        if full_only_seq.shape[0] > 0:
-            out[full_idx] = full_only_seq[: full_idx.shape[0]]
+        # Env-gated fused path (COSMOS_NPU_HYOPS_PACK=1): one AscendC kernel
+        # does both row scatters (fwd 0.16 vs 0.59 ms at 8k rows x 1024); any
+        # shape/dtype the op does not cover falls back to the writes below.
+        # The backward stays vendor index_select either way.
+        fused = None
+        if _HYOPS_PACK:
+            from cosmos_framework.utils import hyops_npu
+
+            if hyops_npu.enabled():
+                fused = hyops_npu.pack_scatter(
+                    causal_seq, causal_idx, full_only_seq, full_idx
+                )
+        if fused is not None:
+            gate_probe.hit("pack_hyops")
+            out = fused
+        else:
+            gate_probe.hit("pack_fallback")
+            out = causal_seq.new_empty(
+                int(causal_idx.shape[0] + full_idx.shape[0]), *causal_seq.shape[1:]
+            )
+            if causal_seq.shape[0] > 0:
+                out[causal_idx] = causal_seq[: causal_idx.shape[0]]
+            if full_only_seq.shape[0] > 0:
+                out[full_idx] = full_only_seq[: full_idx.shape[0]]
         ctx.causal_rows = causal_seq.shape[0]  # sliced-off rows get zero grad
         ctx.full_rows = full_only_seq.shape[0]
         ctx.save_for_backward(causal_idx, full_idx)
