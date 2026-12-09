@@ -8,7 +8,11 @@ from torch import nn
 from transformers.activations import ACT2FN
 
 from cosmos_framework.data.generator.sequence_packing import ModalityData
+from cosmos_framework.utils import gate_probe, relu2_npu
 
+# COSMOS_NPU_RELU2=1: fused aclnnSquaredRelu replaces Relu+Pows/ReluGrad.
+# Must run before any MLPconnector captures ACT2FN[hidden_act] below.
+relu2_npu.install()
 
 def has_noisy_tokens(modality_data: ModalityData | None) -> bool:
     """Check if a modality has valid noisy tokens for loss computation."""
