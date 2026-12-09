@@ -675,4 +675,11 @@ def build_packed_sequence(
     # Not needed anymore, can cause recompilations.
     input_pack.pop("split_lens", None)
     input_pack.pop("attn_modes", None)
+    # Compact bool (harmless to dynamo, unlike the str list) so the sequence
+    # packing fast paths in sequence_packing.runtime (COSMOS_NPU_PACK_FN /
+    # PACK_EMPTY / HYOPS_PACK / TRITON_SCATTER) can still tell whether every
+    # split is causal/full after attn_modes is dropped here.
+    input_pack["_modes_all_simple"] = bool(attn_modes) and all(
+        m in ("causal", "full") for m in attn_modes
+    )
     return input_pack, attention_meta, natten_metadata_list

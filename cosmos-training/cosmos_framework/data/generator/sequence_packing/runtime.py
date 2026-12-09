@@ -3,9 +3,55 @@
 
 """Runtime SequencePack helpers used by attention and context parallel paths."""
 
+import os
 from typing import Any, List, Tuple
 
+
+# COSMOS_NPU_PACK_EMPTY=1: build get_all_seq output with new_empty instead of
+# new_zeros when every packed token is causal/full (host-side attn_modes check,
+# no device sync) — the two scatters then cover every row, zeroing is redundant.
+_PACK_EMPTY = os.environ.get("COSMOS_NPU_PACK_EMPTY") == "1"
+# COSMOS_NPU_PACK_FN=1: route get_all_seq through a custom autograd.Function
+# whose backward uses index_select (GatherV2) instead of the engine's Index op.
+# Same fwd scatters; on NPU index_select runs ~5x faster than advanced-indexing
+# gather at the [54282,8,128] bf16 pack shape (op microbench: fwd+bwd
+# 1.75 -> 1.08 ms/call). Guarded by the all-causal/full attn_modes check (the
+# two scatters then cover every row, so no zero-fill is needed).
+_PACK_FN = os.environ.get("COSMOS_NPU_PACK_FN") == "1"
 import torch
+
+from cosmos_framework.utils import gate_probe
+
+
+class _PackScatterFn(torch.autograd.Function):
+    """out[causal_indices] = causal_seq; out[full_indices] = full_only_seq."""
+
+    @staticmethod
+    def forward(ctx, causal_seq, full_only_seq, causal_idx, full_idx):
+        gate_probe.hit("pack_fallback")
+        out = causal_seq.new_empty(
+            int(causal_idx.shape[0] + full_idx.shape[0]), *causal_seq.shape[1:]
+        )
+        if causal_seq.shape[0] > 0:
+            out[causal_idx] = causal_seq[: causal_idx.shape[0]]
+        if full_only_seq.shape[0] > 0:
+            out[full_idx] = full_only_seq[: full_idx.shape[0]]
+        ctx.causal_rows = causal_seq.shape[0]  # sliced-off rows get zero grad
+        ctx.full_rows = full_only_seq.shape[0]
+        ctx.save_for_backward(causal_idx, full_idx)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        causal_idx, full_idx = ctx.saved_tensors
+        grads = []
+        for idx, rows in ((causal_idx, ctx.causal_rows), (full_idx, ctx.full_rows)):
+            gr = torch.index_select(g, 0, idx)
+            if gr.shape[0] != rows:  # defensive; normally equal
+                pad = gr.new_zeros((rows - gr.shape[0], *gr.shape[1:]))
+                gr = torch.cat((gr, pad), dim=0)
+            grads.append(gr)
+        return grads[0], grads[1], None, None
 
 from cosmos_framework.utils import log
 
@@ -432,13 +478,41 @@ def get_all_seq(pack: SequencePack) -> torch.Tensor:
     _ensure_core_metadata(pack)
     if pack["is_sharded"]:
         assert False, "get_all_seq is not supported in context parallel sharded mode"
-    out = pack["causal_seq"].new_zeros(
-        int(pack["_causal_indices"].shape[0] + pack["_full_indices"].shape[0]), *pack["causal_seq"].shape[1:]
-    )  # [seq_len,D]
-    if pack["causal_seq"].shape[0] > 0:
-        out[pack["_causal_indices"]] = pack["causal_seq"][: pack["_causal_indices"].shape[0]]
-    if pack["full_only_seq"].shape[0] > 0:
-        out[pack["_full_indices"]] = pack["full_only_seq"][: pack["_full_indices"].shape[0]]
+    causal_indices = pack["_causal_indices"]
+    full_indices = pack["_full_indices"]
+    causal_seq = pack["causal_seq"]
+    full_only_seq = pack["full_only_seq"]
+    # build_packed_sequence drops attn_modes (dynamo recompiles on the str
+    # list) and records the derived bool `_modes_all_simple` instead. Without
+    # the fallback the fast paths below were unreachable for MoT training
+    # packs and every get_all_seq fell back to new_zeros + two index writes.
+    modes_ok = pack.get("_modes_all_simple")
+    if modes_ok is None:
+        modes = pack.get("attn_modes")
+        modes_ok = bool(modes) and all(m in ("causal", "full") for m in modes)
+    if _PACK_FN:
+        if modes_ok:
+            gate_probe.hit("getall_packfn")
+            return _PackScatterFn.apply(
+                causal_seq, full_only_seq, causal_indices, full_indices
+            )
+    # _PACK_EMPTY: with all-causal/full splits the two scatters below write every
+    # row of `out`, so the zero-fill is redundant. Guarded by the all-simple
+    # check (a "noise" mode leaves unwritten rows -> keep new_zeros).
+    if _PACK_EMPTY and modes_ok:
+        gate_probe.hit("getall_packempty")
+        out = causal_seq.new_empty(
+            int(causal_indices.shape[0] + full_indices.shape[0]), *causal_seq.shape[1:]
+        )  # [seq_len,D]
+    else:
+        gate_probe.hit("getall_packzeros")
+        out = causal_seq.new_zeros(
+            int(causal_indices.shape[0] + full_indices.shape[0]), *causal_seq.shape[1:]
+        )  # [seq_len,D]
+    if causal_seq.shape[0] > 0:
+        out[causal_indices] = causal_seq[: causal_indices.shape[0]]
+    if full_only_seq.shape[0] > 0:
+        out[full_indices] = full_only_seq[: full_indices.shape[0]]
     return out
 
 
