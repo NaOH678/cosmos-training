@@ -636,29 +636,58 @@ class PackedAttentionMoT(nn.Module):
         k_gen = k_gen_in.view(-1, self.num_key_value_heads, self.head_dim)  # [N_gen,num_kv_heads,head_dim]
         v_gen = v_gen_in.view(-1, self.num_key_value_heads, self.head_dim)  # [N_gen,num_kv_heads,head_dim]
 
-        q_und = self.q_norm(q_und)  # [N_und,num_heads,head_dim]
-        k_und = self.k_norm(k_und)  # [N_und,num_kv_heads,head_dim]
-
-        q_gen = self.q_norm_moe_gen(q_gen)  # [N_gen,num_heads,head_dim]
-        k_gen = self.k_norm_moe_gen(k_gen)  # [N_gen,num_kv_heads,head_dim]
-
         packed_cos = packed_position_embeddings[0]
         packed_sin = packed_position_embeddings[1]
 
-        q_und_, k_und_ = self._apply_rotary_pos_emb(
-            q_und,
-            k_und,
-            get_und_seq(packed_cos),
-            get_und_seq(packed_sin),
-            unsqueeze_dim=1,
-        )  # q_und_: [N_und,num_heads,head_dim], k_und_: [N_und,num_kv_heads,head_dim]
-        q_gen_, k_gen_ = self._apply_rotary_pos_emb(
-            q_gen,
-            k_gen,
-            get_gen_seq(packed_cos),
-            get_gen_seq(packed_sin),
-            unsqueeze_dim=1,
-        )  # q_gen_: [N_gen,num_heads,head_dim], k_gen_: [N_gen,num_kv_heads,head_dim]
+        # Env-gated fused path (COSMOS_NPU_TRITONFUSE_QKROPE=1, default on
+        # under the master gate): per-head RMSNorm + GPT-NeoX half-rotation
+        # RoPE on the packed bf16 tokens, one persistent Triton kernel per
+        # Q/K tensor.  Falls through to the vendor chain for any unsupported
+        # norm/shape/dtype combination.
+        q_und_ = k_und_ = q_gen_ = k_gen_ = None
+        from cosmos_framework.utils import triton_fuse_npu
+
+        if triton_fuse_npu.enabled():
+            fused = triton_fuse_npu.qk_norm_rope_packed(
+                self.q_norm,
+                self.k_norm,
+                q_und,
+                k_und,
+                get_und_seq(packed_cos),
+                get_und_seq(packed_sin),
+            )
+            if fused is not None:
+                q_und_, k_und_ = fused
+            fused = triton_fuse_npu.qk_norm_rope_packed(
+                self.q_norm_moe_gen,
+                self.k_norm_moe_gen,
+                q_gen,
+                k_gen,
+                get_gen_seq(packed_cos),
+                get_gen_seq(packed_sin),
+            )
+            if fused is not None:
+                q_gen_, k_gen_ = fused
+        if q_und_ is None:
+            q_und = self.q_norm(q_und)  # [N_und,num_heads,head_dim]
+            k_und = self.k_norm(k_und)  # [N_und,num_kv_heads,head_dim]
+            q_und_, k_und_ = self._apply_rotary_pos_emb(
+                q_und,
+                k_und,
+                get_und_seq(packed_cos),
+                get_und_seq(packed_sin),
+                unsqueeze_dim=1,
+            )  # q_und_: [N_und,num_heads,head_dim], k_und_: [N_und,num_kv_heads,head_dim]
+        if q_gen_ is None:
+            q_gen = self.q_norm_moe_gen(q_gen)  # [N_gen,num_heads,head_dim]
+            k_gen = self.k_norm_moe_gen(k_gen)  # [N_gen,num_kv_heads,head_dim]
+            q_gen_, k_gen_ = self._apply_rotary_pos_emb(
+                q_gen,
+                k_gen,
+                get_gen_seq(packed_cos),
+                get_gen_seq(packed_sin),
+                unsqueeze_dim=1,
+            )  # q_gen_: [N_gen,num_heads,head_dim], k_gen_: [N_gen,num_kv_heads,head_dim]
 
         packed_query_states_ = from_und_gen_splits(q_und_, q_gen_, pack)  # [N_und+N_gen,num_heads,head_dim]
         packed_key_states_ = from_und_gen_splits(k_und_, k_gen_, pack)  # [N_und+N_gen,num_kv_heads,head_dim]
@@ -669,14 +698,23 @@ class PackedAttentionMoT(nn.Module):
         # qk_norm_for_text=False, i.e. the Nemotron-3 config).  The raw k_und_ is kept
         # in packed_key_states_ for the reasoner's own causal self-attention.
         if self.k_norm_und_for_gen is not None:
-            k_und_normalized = self.k_norm_und_for_gen(k_und)  # RMSNorm before RoPE
-            _, k_und_for_gen_ = self._apply_rotary_pos_emb(
-                q_und_,  # dummy q — already RoPE-applied, output discarded; only k is used
-                k_und_normalized,
-                get_und_seq(packed_cos),
-                get_und_seq(packed_sin),
-                unsqueeze_dim=1,
-            )  # k_und_for_gen_: [N_und,num_kv_heads,head_dim]
+            k_und_for_gen_ = None
+            if triton_fuse_npu.enabled():
+                k_und_for_gen_ = triton_fuse_npu.qk_norm_rope_k(
+                    self.k_norm_und_for_gen,
+                    k_und,
+                    get_und_seq(packed_cos),
+                    get_und_seq(packed_sin),
+                )
+            if k_und_for_gen_ is None:
+                k_und_normalized = self.k_norm_und_for_gen(k_und)  # RMSNorm before RoPE
+                _, k_und_for_gen_ = self._apply_rotary_pos_emb(
+                    q_und_,  # dummy q — already RoPE-applied, output discarded; only k is used
+                    k_und_normalized,
+                    get_und_seq(packed_cos),
+                    get_und_seq(packed_sin),
+                    unsqueeze_dim=1,
+                )  # k_und_for_gen_: [N_und,num_kv_heads,head_dim]
             packed_key_states_normalized_: SequencePack | None = from_und_gen_splits(k_und_for_gen_, k_gen_, pack)
         else:
             packed_key_states_normalized_ = None
@@ -1212,8 +1250,20 @@ class MoTDecoderLayer(nn.Module):
             gen_attn_out = get_gen_seq(pack_attn_out)
             # No residual_und here: the gen_only MLP branch below builds its own
             # length-0 und sequence for ``mlp_out_und_seq``; carrying one through
-            # this branch is dead code.
-            residual_gen = get_gen_seq(input) + gen_attn_out
+            # this branch is dead code.  COSMOS_NPU_TRITONFUSE_ADDRMS=1 fuses
+            # the residual add into the following RMSNorm.
+            residual_gen = ln_out_gen = None
+            from cosmos_framework.utils import triton_fuse_npu
+
+            fused = triton_fuse_npu.add_rms_norm_packed(
+                self.post_attention_layernorm_moe_gen,
+                gen_attn_out,
+                get_gen_seq(input),
+            )
+            if fused is not None:
+                ln_out_gen, residual_gen = fused
+            if residual_gen is None:
+                residual_gen = get_gen_seq(input) + gen_attn_out
         else:
             # STANDARD PATH: Process both und and gen tokens
             pack_attn_out, kv_to_store = self.self_attn(
@@ -1223,8 +1273,27 @@ class MoTDecoderLayer(nn.Module):
                 natten_metadata=natten_metadata,
                 memory_value=memory_value,
             )
-            residual_und = get_und_seq(input) + get_und_seq(pack_attn_out)  # [N_und,hidden_size]
-            residual_gen = get_gen_seq(input) + get_gen_seq(pack_attn_out)  # [N_gen,hidden_size]
+            residual_und = ln_out_und = residual_gen = ln_out_gen = None
+            from cosmos_framework.utils import triton_fuse_npu
+
+            fused = triton_fuse_npu.add_rms_norm_packed(
+                self.post_attention_layernorm,
+                get_und_seq(pack_attn_out),
+                get_und_seq(input),
+            )
+            if fused is not None:
+                ln_out_und, residual_und = fused
+            fused = triton_fuse_npu.add_rms_norm_packed(
+                self.post_attention_layernorm_moe_gen,
+                get_gen_seq(pack_attn_out),
+                get_gen_seq(input),
+            )
+            if fused is not None:
+                ln_out_gen, residual_gen = fused
+            if residual_und is None:
+                residual_und = get_und_seq(input) + get_und_seq(pack_attn_out)  # [N_und,hidden_size]
+            if residual_gen is None:
+                residual_gen = get_gen_seq(input) + get_gen_seq(pack_attn_out)  # [N_gen,hidden_size]
 
         # Pre-MLP layernorm and processing
         lbl_metadata_dict: dict[str, LBLMetadata] = dict()
@@ -1232,7 +1301,8 @@ class MoTDecoderLayer(nn.Module):
         if gen_only:
             # gen_only: skip und, compute gen tokens only
             ln_out_und = residual_gen.new_empty(0, residual_gen.shape[-1])
-            ln_out_gen = self.post_attention_layernorm_moe_gen(residual_gen)
+            if ln_out_gen is None:
+                ln_out_gen = self.post_attention_layernorm_moe_gen(residual_gen)
 
             # UNPAD MLP INPUT (gen only)
             gen_len = pack_attn_out["_num_full_tokens"]
@@ -1254,8 +1324,10 @@ class MoTDecoderLayer(nn.Module):
             mlp_out_gen_seq = residual_gen + mlp_out_gen
         else:
             # STANDARD PATH: Process both und and gen tokens
-            ln_out_und = self.post_attention_layernorm(residual_und)  # [N_und,hidden_size]
-            ln_out_gen = self.post_attention_layernorm_moe_gen(residual_gen)  # [N_gen,hidden_size]
+            if ln_out_und is None:
+                ln_out_und = self.post_attention_layernorm(residual_und)  # [N_und,hidden_size]
+            if ln_out_gen is None:
+                ln_out_gen = self.post_attention_layernorm_moe_gen(residual_gen)  # [N_gen,hidden_size]
 
             # UNPAD MLP INPUT ===============
             # NOTE: This is only need for the MoE auxiliary loss computation and to avoid
