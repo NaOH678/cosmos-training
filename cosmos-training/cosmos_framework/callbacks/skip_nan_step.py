@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.distributed as dist
 from litegen import device as accelerator
 
 from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils import log
+from cosmos_framework.utils import gate_probe, log
 from cosmos_framework.utils.callback import Callback
 
 
@@ -41,6 +43,15 @@ class SkipNaNStep(Callback):
         loss: torch.Tensor,
         iteration: int = 0,
     ) -> None:
+        # Ported from the 384s branch: run the NaN predicate (and therefore the
+        # per-step host sync / optimizer-phase all_reduce) only every N steps.
+        # Default 1 keeps the stock per-step behaviour; 0 disables the check.
+        interval = int(os.environ.get("COSMOS_NPU_SKIP_NAN_INTERVAL", "1"))
+        if interval == 0 or (interval > 1 and (iteration + 1) % interval != 0):
+            gate_probe.hit("skipnan_interval_skip")
+            self._nan_detected = False
+            return
+        gate_probe.hit("skipnan_sync")
         if torch.isnan(loss).any() or torch.isinf(loss).any():
             self._nan_detected = True
 
@@ -52,6 +63,11 @@ class SkipNaNStep(Callback):
         grad_scaler: torch.amp.GradScaler,
         iteration: int = 0,
     ) -> None:
+        interval = int(os.environ.get("COSMOS_NPU_SKIP_NAN_INTERVAL", "1"))
+        if interval == 0 or (interval > 1 and (iteration + 1) % interval != 0):
+            gate_probe.hit("skipnan_opt_skip")
+            return
+        gate_probe.hit("skipnan_opt_check")
         nan_flag = torch.tensor([1.0 if self._nan_detected else 0.0], device=accelerator.get_device())
         dist.all_reduce(nan_flag, op=dist.ReduceOp.SUM)
         nan_rank_count = int(nan_flag.item())
